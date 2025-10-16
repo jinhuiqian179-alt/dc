@@ -1,0 +1,550 @@
+%% VPP-Data Center Bi-Level Optimization with Spatio-Temporal Load Shifting
+% This script implements the joint dispatch model described in the literature review.
+% The model is a bi-level optimization problem:
+% - Upper Level: VPP operator maximizes profit by controlling generation and setting
+%   the electricity price for data centers.
+% - Lower Level: Data centers minimize operational costs by adjusting active servers
+%   and shifting computational workloads in time and space.
+%
+% The model is solved as a single-level MILP by replacing the lower-level
+% problem with its KKT (Karush-Kuhn-Tucker) optimality conditions.
+
+clear; clc; close all;
+
+%% ------------------- Model Parameters -------------------
+fprintf('=== Initializing Model Parameters ===\n');
+
+% --- Time and Asset Counts ---
+T = 24;              % Time periods (hours)
+N_dc = 3;            % Number of data centers
+N_gen = 3;           % Number of conventional generators
+N_bus = 6;           % Number of grid buses
+N_branch = 7;        % Number of grid branches
+
+% --- Grid Topology ---
+% Bus Data: [BusID, Type, Voltage, BaseLoad]
+% Type: 3=Slack, 2=PV (Generator), 1=PQ (Load)
+bus_data = [
+    1, 3, 220, 0.0;     % Slack Bus
+    2, 2, 110, 0.0;     % Generator 1 Bus
+    3, 2, 110, 0.0;     % Generator 2 Bus
+    4, 1, 35, 1.0;      % Data Center 1 Bus
+    5, 1, 35, 1.0;      % Data Center 2 Bus
+    6, 1, 35, 1.0       % Data Center 3 Bus
+];
+% Branch Data: [From, To, Resistance, Reactance, Capacity]
+branch_data = [
+    1, 2, 0.008, 0.050, 120;
+    1, 3, 0.012, 0.070, 100;
+    1, 4, 0.015, 0.080, 80;
+    2, 5, 0.010, 0.060, 60;
+    3, 6, 0.018, 0.090, 70;
+    4, 5, 0.006, 0.035, 50;
+    5, 6, 0.008, 0.045, 45
+];
+
+% --- Wholesale Electricity Price (VPP's interaction with main grid) ---
+fprintf('--- Loading wholesale electricity prices ---\n');
+try
+    price_data = load_pjm_price_data('201201-da.csv', T);
+    price_grid = price_data.prices;  % pi_t^grid: Wholesale price
+    fprintf('✓ PJM price data loaded successfully.\n');
+catch ME
+    fprintf('⚠ PJM data file not found or failed to load. Using simulated data.\n');
+    base_price = 450;
+    price_multiplier = [0.4, 0.4, 0.4, 0.4, 0.4, 0.4, 0.7, 0.9, ...
+                        1.5, 1.6, 1.6, 1.5, 1.2, 1.2, 1.1, 1.1, ...
+                        1.2, 1.3, 1.8, 1.9, 1.8, 1.6, 1.1, 0.8];
+    rng(123);
+    price_variation = 0.95 + 0.1 * rand(1, T);
+    price_grid = base_price * price_multiplier .* price_variation;
+end
+
+price_grid = reshape(price_grid, 1, T);
+
+% --- Generator Parameters ---
+P_gen_max = [40; 60; 80];        % Max power (MW)
+P_gen_min = [8; 12; 0];          % Min power (MW)
+cost_gen = [320; 250; 50];       % Fuel cost ($/MWh)
+ramp_up = [15; 20; 40];          % Ramping up limit (MW/h)
+ramp_down = [15; 20; 40];        % Ramping down limit (MW/h)
+startup_cost = [1500; 2500; 150]; % Startup cost ($)
+shutdown_cost = [800; 1500; 80];  % Shutdown cost ($)
+carbon_emission_factor = [0.78; 0.85; 0.05]; % tCO2/MWh
+carbon_price = 40.5;            % Carbon price ($/tCO2)
+daily_carbon_limit = 1500;      % Max daily carbon emission (tCO2)
+
+% --- Data Center Parameters ---
+P_dc_max = [25; 30; 35];         % Max power consumption (MW)
+P_dc_min = [2; 3; 4];           % Min (base) power consumption (MW)
+N_server_max = [600; 750; 900];   % Max number of servers
+P_server = [2.5; 3.0; 3.5];      % Power per server (kW)
+Server_capacity = [1.0; 1.2; 1.5]; % Computational capacity per server (jobs/h)
+C_server = 0.05;                 % Operating cost per active server ($/h)
+
+% Generate and decompose computational load based on the DOCX model
+Data_load_actual = generate_realistic_data_load_fixed(N_dc, T);
+base_load_ratio = 0.25;      % Interactive workload ratio
+spatial_load_ratio = 0.45;   % Spatially shiftable workload ratio
+time_load_ratio = 0.30;      % Temporally shiftable workload ratio
+
+Base_Computational_Load = Data_load_actual * base_load_ratio;
+Spatial_Load_Original = Data_load_actual * spatial_load_ratio;
+Time_Load_Original = Data_load_actual * time_load_ratio;
+
+% Set spatial transfer limits (e.g., max 50% of a DC's spatial load can go to any other single DC)
+max_spatial_transfer_ratio = 0.5;
+P_spatial_max_transfer = zeros(N_dc, N_dc, T);
+for t = 1:T
+    for dc_from = 1:N_dc
+        for dc_to = 1:N_dc
+            if dc_from ~= dc_to
+                P_spatial_max_transfer(dc_from, dc_to, t) = Spatial_Load_Original(dc_from, t) * max_spatial_transfer_ratio;
+            end
+        end
+    end
+end
+fprintf('✓ Data center computational load defined and decomposed.\n');
+
+% --- Energy Storage Parameters ---
+battery_capacity = [15; 20; 25];    % MWh
+battery_power = [8; 10; 12];        % MW
+battery_efficiency = 0.95;          % Round-trip efficiency
+initial_soc_value = 0.5;
+battery_init_soc = ones(N_dc, 1) * initial_soc_value; % Initial State of Charge
+soc_max_ratio = 0.95;               % Max SOC ratio
+soc_min_ratio = 0.10;               % Min SOC ratio
+battery_degradation_coeff = 0.6;    % Degradation cost ($/MWh throughput)
+
+% --- Node Mappings ---
+gen_buses = [2; 3; 1];
+dc_buses = [4; 5; 6];
+
+%% ------------------- YALMIP Variable Declaration -------------------
+fprintf('\n=== Defining Optimization Variables ===\n');
+
+% --- Upper-Level VPP Variables ---
+P_gen = sdpvar(N_gen, T, 'full');      % Generator power output
+u_gen = binvar(N_gen, T, 'full');      % Generator on/off status
+v_start = binvar(N_gen, T, 'full');    % Generator startup event
+v_stop = binvar(N_gen, T, 'full');     % Generator shutdown event
+theta = sdpvar(N_bus, T, 'full');      % Bus voltage angle
+P_flow = sdpvar(N_branch, T, 'full');  % Branch power flow
+P_batt_charge = sdpvar(N_dc, T, 'full'); % Battery charging power
+P_batt_discharge = sdpvar(N_dc, T, 'full');% Battery discharging power
+SOC_batt = sdpvar(N_dc, T, 'full');    % Battery state of charge
+u_batt_charge = binvar(N_dc, T, 'full'); % Battery charging status
+u_batt_discharge = binvar(N_dc, T, 'full');% Battery discharging status
+price_sell = sdpvar(1, T, 'full');     % VPP's selling price to DCs (KEY DECISION VARIABLE)
+
+% --- Lower-Level Data Center Primal Variables ---
+N_servers = intvar(N_dc, T, 'full');      % Number of active servers
+P_dc_actual = sdpvar(N_dc, T, 'full');    % DC actual power consumption
+P_spatial_transfer = sdpvar(N_dc, N_dc, T, 'full'); % Spatially transferred load
+P_time_processed = sdpvar(N_dc, T, 'full');   % Temporally processed load
+Pending_Load = sdpvar(N_dc, T, 'full');   % Pending temporal load queue
+
+% --- Lower-Level KKT Dual Variables ---
+lambda_dc = sdpvar(N_dc, T, 'full');            % Dual for power-server equality
+lambda_spatial_bal = sdpvar(N_dc, T, 'full');   % Dual for spatial balance equality
+lambda_temporal_dyn = sdpvar(N_dc, T, 'full');  % Dual for temporal dynamics equality
+lambda_temporal_final = sdpvar(N_dc, 1, 'full');% Dual for final temporal queue equality
+mu_1 = sdpvar(N_dc, T, 'full'); % Dual for DC power max limit
+mu_2 = sdpvar(N_dc, T, 'full'); % Dual for DC power min limit
+mu_3 = sdpvar(N_dc, T, 'full'); % Dual for server max limit
+mu_4 = sdpvar(N_dc, T, 'full'); % Dual for server capacity limit
+mu_pending_nonneg = sdpvar(N_dc, T, 'full'); % Dual for pending load non-negativity
+mu_spatial_nonneg = sdpvar(N_dc, N_dc, T, 'full'); % Dual for spatial transfer non-negativity
+mu_time_nonneg = sdpvar(N_dc, T, 'full');    % Dual for time processed non-negativity
+mu_spatial_max = sdpvar(N_dc, N_dc, T, 'full'); % Dual for spatial transfer max limit
+
+% --- Big-M Method Auxiliary Variables ---
+y_1 = binvar(N_dc, T, 'full');
+y_2 = binvar(N_dc, T, 'full');
+y_3 = binvar(N_dc, T, 'full');
+y_4 = binvar(N_dc, T, 'full');
+y_pending_nonneg = binvar(N_dc, T, 'full');
+y_spatial_nonneg = binvar(N_dc, N_dc, T, 'full');
+y_time_nonneg = binvar(N_dc, T, 'full');
+y_spatial_max = binvar(N_dc, N_dc, T, 'full');
+M = 10000; % A large constant
+
+%% ------------------- Objective Function (Upper-Level) -------------------
+fprintf('--- Building Upper-Level Objective Function ---\n');
+
+% Matrix expansions for vectorized calculations
+price_grid_matrix = repmat(price_grid, N_gen, 1);
+cost_gen_matrix = repmat(cost_gen, 1, T);
+startup_cost_matrix = repmat(startup_cost, 1, T);
+shutdown_cost_matrix = repmat(shutdown_cost, 1, T);
+carbon_factor_matrix = repmat(carbon_emission_factor, 1, T);
+price_grid_battery_matrix = repmat(price_grid, N_dc, 1);
+
+% VPP Revenues
+generation_revenue = sum(sum(P_gen .* price_grid_matrix)); % From selling to grid
+battery_arbitrage_revenue = sum(sum((P_batt_discharge - P_batt_charge) .* price_grid_battery_matrix)); % From storage arbitrage
+
+% VPP Costs
+fuel_cost = sum(sum(P_gen .* cost_gen_matrix));
+startup_cost_total = sum(sum(v_start .* startup_cost_matrix));
+shutdown_cost_total = sum(sum(v_stop .* shutdown_cost_matrix));
+battery_degradation_cost = battery_degradation_coeff * sum(sum(P_batt_charge + P_batt_discharge));
+carbon_cost_total = carbon_price * sum(sum(P_gen .* carbon_factor_matrix));
+
+% Revenue from Data Centers (Transformed using Strong Duality)
+% This term replaces `sum(sum(price_sell .* P_dc_actual))`
+dc_electricity_revenue = sum(sum( lambda_dc .* repmat(P_dc_min, 1, T) ...
+                               - mu_1 .* repmat(P_dc_max, 1, T) ...
+                               + mu_2 .* repmat(P_dc_min, 1, T) ...
+                               - mu_3 .* repmat(N_server_max, 1, T))) ...
+                       - sum(sum(lambda_spatial_bal .* Spatial_Load_Original)) ...
+                       - sum(sum(lambda_temporal_dyn .* Time_Load_Original)) ...
+                       - sum(sum(sum(mu_spatial_max .* P_spatial_max_transfer)));
+
+% Total VPP Net Profit (to be maximized)
+upper_objective = generation_revenue ...
+                + battery_arbitrage_revenue ...
+                + dc_electricity_revenue ...
+                - fuel_cost ...
+                - startup_cost_total ...
+                - shutdown_cost_total ...
+                - battery_degradation_cost ...
+                - carbon_cost_total;
+
+% YALMIP seeks to minimize, so we minimize the negative of our objective
+objective = -upper_objective;
+
+%% ------------------- Constraints -------------------
+fprintf('--- Building Model Constraints ---\n');
+constraints = [];
+
+% A. Upper-Level VPP Constraints
+fprintf('  > Adding VPP operational constraints...\n');
+% Price setting constraint
+constraints = [constraints, price_sell >= 0.8 * min(price_grid), price_sell <= 1.2 * max(price_grid)];
+% System power balance
+for t = 1:T
+    total_generation = sum(P_gen(:, t));
+    total_load = sum(P_dc_actual(:, t));
+    net_battery_charge = sum(P_batt_charge(:, t) - P_batt_discharge(:, t));
+    constraints = [constraints, total_generation == total_load + net_battery_charge];
+end
+% Nodal power balance
+for t = 1:T
+    for bus = 1:N_bus
+        node_injection = 0;
+        for g = 1:N_gen
+            if gen_buses(g) == bus, node_injection = node_injection + P_gen(g, t); end
+        end
+        for dc = 1:N_dc
+            if dc_buses(dc) == bus
+                node_injection = node_injection - P_dc_actual(dc, t) + P_batt_discharge(dc, t) - P_batt_charge(dc, t);
+            end
+        end
+        for br = 1:N_branch
+            if branch_data(br, 1) == bus, node_injection = node_injection - P_flow(br, t);
+            elseif branch_data(br, 2) == bus, node_injection = node_injection + P_flow(br, t);
+            end
+        end
+        constraints = [constraints, node_injection == 0];
+    end
+end
+% DC power flow
+for t = 1:T
+    for br = 1:N_branch
+        from_bus = branch_data(br, 1); to_bus = branch_data(br, 2);
+        reactance = branch_data(br, 4);
+        constraints = [constraints, P_flow(br, t) == (theta(from_bus, t) - theta(to_bus, t)) / reactance];
+    end
+end
+% Generator constraints (output, ramping, startup/shutdown logic)
+for g = 1:N_gen
+    for t = 1:T
+        constraints = [constraints, P_gen(g, t) >= P_gen_min(g) * u_gen(g, t), P_gen(g, t) <= P_gen_max(g) * u_gen(g, t)];
+    end
+    for t = 2:T
+        constraints = [constraints, P_gen(g, t) - P_gen(g, t-1) <= ramp_up(g) * u_gen(g, t-1) + P_gen_max(g) * v_start(g, t)];
+        constraints = [constraints, P_gen(g, t-1) - P_gen(g, t) <= ramp_down(g) * u_gen(g, t) + P_gen_max(g) * v_stop(g, t)];
+        constraints = [constraints, u_gen(g, t) - u_gen(g, t-1) == v_start(g, t) - v_stop(g, t), v_start(g, t) + v_stop(g, t) <= 1];
+    end
+    constraints = [constraints, u_gen(g, 1) == v_start(g, 1)];
+end
+% Branch capacity and voltage angle constraints
+constraints = [constraints, P_flow <= repmat(branch_data(:, 5), 1, T), P_flow >= -repmat(branch_data(:, 5), 1, T)];
+constraints = [constraints, theta <= pi, theta >= -pi, theta(1, :) == 0];
+% Energy storage constraints
+for dc = 1:N_dc
+    for t = 1:T
+        constraints = [constraints, P_batt_charge(dc, t) <= battery_power(dc) * u_batt_charge(dc, t), P_batt_discharge(dc, t) <= battery_power(dc) * u_batt_discharge(dc, t)];
+        constraints = [constraints, u_batt_charge(dc, t) + u_batt_discharge(dc, t) <= 1, P_batt_charge(dc, t) >= 0, P_batt_discharge(dc, t) >= 0];
+        constraints = [constraints, SOC_batt(dc, t) <= battery_capacity(dc) * soc_max_ratio, SOC_batt(dc, t) >= battery_capacity(dc) * soc_min_ratio];
+        if t == 1
+            constraints = [constraints, SOC_batt(dc, t) == battery_init_soc(dc) * battery_capacity(dc) + battery_efficiency * P_batt_charge(dc, t) - P_batt_discharge(dc, t) / battery_efficiency];
+        else
+            constraints = [constraints, SOC_batt(dc, t) == SOC_batt(dc, t-1) + battery_efficiency * P_batt_charge(dc, t) - P_batt_discharge(dc, t) / battery_efficiency];
+        end
+    end
+end
+% Carbon emission constraint
+constraints = [constraints, sum(sum(P_gen .* carbon_factor_matrix)) <= daily_carbon_limit];
+
+% B. Lower-Level Primal Feasibility Constraints
+fprintf('  > Adding DC primal feasibility constraints (workload shifting)...\n');
+for t = 1:T
+    for dc = 1:N_dc
+        % Total computational load processed at this DC at this time
+        total_processed_load = Base_Computational_Load(dc, t) + sum(P_spatial_transfer(:, dc, t)) + P_time_processed(dc, t);
+        % Power-server relationship (equality constraint)
+        constraints = [constraints, P_dc_actual(dc, t) == P_dc_min(dc) + N_servers(dc, t) * P_server(dc) / 1000]; % P_server in kW -> MW
+        % Inequality constraints
+        constraints = [constraints, P_dc_actual(dc, t) <= P_dc_max(dc), P_dc_actual(dc, t) >= P_dc_min(dc)];
+        constraints = [constraints, N_servers(dc, t) <= N_server_max(dc)];
+        constraints = [constraints, total_processed_load <= N_servers(dc, t) * Server_capacity(dc)]; % Server capacity must meet load
+        % Spatial load balance (equality)
+        constraints = [constraints, sum(P_spatial_transfer(dc, :, t)) == Spatial_Load_Original(dc, t)];
+        % Temporal load dynamics (equality)
+        if t == 1
+            constraints = [constraints, Pending_Load(dc, t) == Time_Load_Original(dc, t) - P_time_processed(dc, t)];
+        else
+            constraints = [constraints, Pending_Load(dc, t) == Pending_Load(dc, t-1) + Time_Load_Original(dc, t) - P_time_processed(dc, t)];
+        end
+    end
+end
+for dc = 1:N_dc
+    constraints = [constraints, Pending_Load(dc, T) == 0]; % All temporal load must be processed by end of day
+    constraints = [constraints, Pending_Load(dc, :) >= 0, P_time_processed(dc, :) >= 0];
+    for dc_to = 1:N_dc
+        constraints = [constraints, P_spatial_transfer(dc, dc_to, :) >= 0, P_spatial_transfer(dc, dc_to, :) <= squeeze(P_spatial_max_transfer(dc, dc_to, :))'];
+    end
+end
+
+% C. KKT Stationarity (Stability) Conditions
+fprintf('  > Adding KKT stationarity conditions...\n');
+for t = 1:T
+    for dc = 1:N_dc
+        constraints = [constraints, price_sell(t) + lambda_dc(dc, t) + mu_1(dc, t) - mu_2(dc, t) == 0]; % dL/dP_dc_actual
+        constraints = [constraints, C_server - lambda_dc(dc, t) * (P_server(dc)/1000) + mu_3(dc, t) - mu_4(dc, t) * Server_capacity(dc) == 0]; % dL/dN_servers
+        % 修正了符号的正确代码
+        % 修正后的 P_time_processed 平稳性条件
+        % 修正后的 P_spatial_transfer 平稳性条件
+        constraints = [constraints, mu_4(dc, t) - lambda_spatial_bal(dc_from, t) - mu_spatial_nonneg(dc_from, dc, t) + mu_spatial_max(dc_from, dc, t) == 0]; % dL/dP_spatial_transfer
+       
+        if t < T
+            constraints = [constraints, lambda_temporal_dyn(dc, t) - lambda_temporal_dyn(dc, t+1) + mu_pending_nonneg(dc, t) == 0]; % dL/dPending_Load
+        else
+            constraints = [constraints, lambda_temporal_dyn(dc, T) - lambda_temporal_final(dc) + mu_pending_nonneg(dc, T) == 0];
+        end
+        for dc_from = 1:N_dc
+            constraints = [constraints, mu_4(dc, t) - lambda_spatial_bal(dc_from, t) + mu_spatial_nonneg(dc_from, dc, t) - mu_spatial_max(dc_from, dc, t) == 0]; % dL/dP_spatial_transfer
+        end
+    end
+end
+
+% D. KKT Dual Feasibility
+fprintf('  > Adding KKT dual feasibility constraints...\n');
+constraints = [constraints, mu_1 >= 0, mu_2 >= 0, mu_3 >= 0, mu_4 >= 0];
+constraints = [constraints, mu_pending_nonneg >= 0, mu_spatial_nonneg >= 0, mu_time_nonneg >= 0, mu_spatial_max >= 0];
+
+% E. KKT Complementary Slackness (Linearized with Big-M)
+fprintf('  > Adding KKT complementary slackness conditions...\n');
+for t = 1:T
+    for dc = 1:N_dc
+        constraints = [constraints, P_dc_max(dc) - P_dc_actual(dc, t) <= M * y_1(dc, t), mu_1(dc, t) <= M * (1 - y_1(dc, t))];
+        constraints = [constraints, P_dc_actual(dc, t) - P_dc_min(dc) <= M * y_2(dc, t), mu_2(dc, t) <= M * (1 - y_2(dc, t))];
+        constraints = [constraints, N_server_max(dc) - N_servers(dc, t) <= M * y_3(dc, t), mu_3(dc, t) <= M * (1 - y_3(dc, t))];
+        total_processed_load = Base_Computational_Load(dc, t) + sum(P_spatial_transfer(:, dc, t)) + P_time_processed(dc, t);
+        constraints = [constraints, N_servers(dc, t) * Server_capacity(dc) - total_processed_load <= M * y_4(dc, t), mu_4(dc, t) <= M * (1 - y_4(dc, t))];
+        constraints = [constraints, Pending_Load(dc, t) <= M * y_pending_nonneg(dc, t), mu_pending_nonneg(dc, t) <= M * (1 - y_pending_nonneg(dc, t))];
+        constraints = [constraints, P_time_processed(dc, t) <= M * y_time_nonneg(dc, t), mu_time_nonneg(dc, t) <= M * (1 - y_time_nonneg(dc, t))];
+        for dc_from = 1:N_dc
+            constraints = [constraints, P_spatial_transfer(dc_from, dc, t) <= M * y_spatial_nonneg(dc_from, dc, t), mu_spatial_nonneg(dc_from, dc, t) <= M * (1 - y_spatial_nonneg(dc_from, dc, t))];
+            constraints = [constraints, P_spatial_max_transfer(dc_from, dc, t) - P_spatial_transfer(dc_from, dc, t) <= M * y_spatial_max(dc_from, dc, t), mu_spatial_max(dc_from, dc, t) <= M * (1 - y_spatial_max(dc_from, dc, t))];
+        end
+    end
+end
+
+%% ------------------- Solve the Model -------------------
+fprintf('\n=== Configuring and Running the Solver ===\n');
+options = sdpsettings('verbose', 1, 'solver', 'gurobi');
+options.gurobi.TimeLimit = 1800;  % 30 minute time limit
+options.gurobi.MIPGap = 0.005;    % 0.5% optimality gap
+
+fprintf('--- Starting Optimization ---\n');
+tic;
+result = optimize(constraints, objective, options);
+solve_time = toc;
+
+%% ------------------- Results Processing and Visualization -------------------
+
+% 检查求解结果
+if result.problem == 0
+    % ------------------ 1. 求解成功 ------------------
+    fprintf('\n✓ Optimization Successful! Solve Time: %.2f seconds\n', solve_time);
+    
+    % --- 提取最优值 ---
+    P_gen_opt = value(P_gen);
+    P_dc_actual_opt = value(P_dc_actual);
+    price_sell_opt = value(price_sell);
+    P_batt_charge_opt = value(P_batt_charge);
+    P_batt_discharge_opt = value(P_batt_discharge);
+    P_spatial_transfer_opt = value(P_spatial_transfer);
+    P_time_processed_opt = value(P_time_processed);
+    Pending_Load_opt = value(Pending_Load);
+
+    % --- 计算财务指标 ---
+    net_profit = value(upper_objective);
+    gen_revenue_val = value(generation_revenue);
+    dc_revenue_val = value(dc_electricity_revenue);
+    battery_arbitrage_val = value(battery_arbitrage_revenue);
+    fuel_cost_val = value(fuel_cost);
+    carbon_cost_val = value(carbon_cost_total);
+    total_carbon_val = sum(sum(P_gen_opt .* carbon_factor_matrix));
+
+    % --- 显示结果摘要 ---
+    fprintf('\n--- Optimization Results Summary ---\n');
+    fprintf('Total VPP Net Profit: $%.2f\n', net_profit);
+    fprintf('  - Revenue from Grid: $%.2f\n', gen_revenue_val);
+    fprintf('  - Revenue from DCs: $%.2f\n', dc_revenue_val);
+    fprintf('  - Revenue from Storage: $%.2f\n', battery_arbitrage_val);
+    fprintf('  - Fuel Costs: -$%.2f\n', fuel_cost_val);
+    fprintf('  - Carbon Costs: -$%.2f\n', carbon_cost_val);
+    fprintf('Total Carbon Emissions: %.2f tCO2\n', total_carbon_val);
+    fprintf('Average VPP Sale Price: $%.2f/MWh\n', mean(price_sell_opt));
+    
+    % --- 绘图 ---
+    fprintf('\n--- Generating Result Plots ---\n');
+    figure('Position', [50, 50, 1500, 900], 'Name', 'VPP-DC Joint Dispatch Results');
+    
+    % Plot 1: Generation vs. Load
+    subplot(3, 2, 1);
+    area(1:T, P_gen_opt', 'DisplayName', 'Generator Output');
+    hold on;
+    plot(1:T, sum(P_dc_actual_opt, 1), 'k-o', 'LineWidth', 2.5, 'MarkerFaceColor', 'k', 'DisplayName', 'Total DC Load');
+    title('VPP Generation Plan and Total Data Center Load');
+    xlabel('Hour'); ylabel('Power (MW)');
+    legend_entries = cell(1, N_gen);
+    for g = 1:N_gen, legend_entries{g} = sprintf('Gen %d', g); end
+    legend([legend_entries, {'Total DC Load'}], 'Location', 'best');
+    grid on; xlim([1 T]);
+    
+    % Plot 2: Storage Operation vs. Wholesale Price
+    subplot(3, 2, 2);
+    yyaxis left;
+    net_battery = sum(P_batt_discharge_opt - P_batt_charge_opt, 1);
+    bar(1:T, net_battery, 'FaceColor', [0.2 0.6 0.8]);
+    ylabel('Net Storage Power (MW, Discharge > 0)');
+    hold on; plot(xlim, [0 0], 'k--');
+    yyaxis right;
+    plot(1:T, price_grid, 'r-s', 'LineWidth', 2, 'MarkerFaceColor', 'r');
+    ylabel('Wholesale Price ($/MWh)');
+    title('Energy Storage Dispatch vs. Wholesale Price');
+    xlabel('Hour');
+    legend('Net Storage Power', 'Zero Line', 'Wholesale Price', 'Location', 'best');
+    grid on; xlim([1 T]);
+    
+    % Plot 3: VPP Pricing Strategy
+    subplot(3, 2, 3);
+    plot(1:T, price_grid, 'b:o', 'LineWidth', 2, 'DisplayName', 'Wholesale Price (\pi^{grid})');
+    hold on;
+    plot(1:T, price_sell_opt, 'g-^', 'LineWidth', 2.5, 'MarkerFaceColor', 'g', 'DisplayName', 'VPP Sale Price (\pi^{sell})');
+    title('VPP Optimal Pricing Strategy');
+    xlabel('Hour'); ylabel('Price ($/MWh)');
+    legend('show', 'Location', 'best');
+    grid on; xlim([1 T]);
+    
+    % Plot 4: DC Power Response to VPP Price
+    subplot(3, 2, 4);
+    yyaxis left;
+    plot(1:T, P_dc_actual_opt', 'LineWidth', 2);
+    ylabel('DC Power Consumption (MW)');
+    yyaxis right;
+    plot(1:T, price_sell_opt, 'k--s', 'LineWidth', 2, 'MarkerFaceColor', 'k');
+    ylabel('VPP Sale Price ($/MWh)');
+    title('Data Center Power Response to VPP Pricing');
+    xlabel('Hour');
+    dc_legends = cell(1, N_dc);
+    for dc = 1:N_dc, dc_legends{dc} = sprintf('DC %d Power', dc); end
+    legend([dc_legends, {'VPP Price'}], 'Location', 'best');
+    grid on; xlim([1 T]);
+
+    % Plot 5: Effect of Temporal Load Shifting
+    subplot(3, 2, 5);
+    total_original_load = sum(Data_load_actual, 1);
+    total_processed_load_opt = zeros(1, T);
+    for t=1:T, for dc=1:N_dc
+        total_processed_load_opt(t) = total_processed_load_opt(t) + Base_Computational_Load(dc,t) + sum(P_spatial_transfer_opt(:,dc,t)) + P_time_processed_opt(dc,t);
+    end, end
+    plot(1:T, total_original_load, 'b--o', 'LineWidth', 2, 'DisplayName', 'Original Total Workload');
+    hold on;
+    plot(1:T, total_processed_load_opt, 'g-s', 'LineWidth', 2, 'MarkerFaceColor', 'g', 'DisplayName', 'Scheduled Total Workload');
+    title('Data Center Total Workload: Original vs. Scheduled');
+    xlabel('Hour'); ylabel('Computational Load (jobs)');
+    legend('show', 'Location', 'best');
+    grid on; xlim([1 T]);
+    
+    % Plot 6: Temporal Load Queue Dynamics
+    subplot(3, 2, 6);
+    bar(1:T, [sum(Time_Load_Original, 1)', sum(P_time_processed_opt, 1)'], 'grouped');
+    hold on;
+    plot(1:T, sum(Pending_Load_opt, 1), 'm-.*', 'LineWidth', 2.5, 'DisplayName', 'Pending Load Queue');
+    title('Temporal Workload Scheduling');
+    xlabel('Hour'); ylabel('Computational Load (jobs)');
+    legend('New Arrivals', 'Processed Load', 'Pending Queue', 'Location', 'best');
+    grid on; xlim([1 T]);
+
+elseif result.problem == 3 || result.problem == 4 % ------------------ 2. 求解不可行 ------------------
+    fprintf('\n--- Model is INFEASIBLE or UNBOUNDED. Computing IIS... ---\n');
+    try
+        % 让 YALMIP 调用 Gurobi 的 IIS 功能
+        gurobi_iis(constraints, [], options);
+        fprintf('IIS 已计算完成，并已保存到您当前目录下的 `gurobi.ilp` 文件中。\n');
+        fprintf('请用文本编辑器打开此文件，查看导致冲突的最小约束集。\n');
+    catch ME
+        fprintf('计算 IIS 失败: %s\n', ME.message);
+        fprintf('请检查您的 Gurobi 和 YALMIP 版本是否支持 IIS 功能。\n');
+    end
+    
+else
+    % ------------------ 3. 其他求解失败情况 ------------------
+    fprintf('\n✗ Optimization Failed. Solver status: %s\n', result.info);
+end
+
+fprintf('\n=== Script Finished ===\n');
+
+%% ------------------- Helper Functions -------------------
+function Data_load_actual = generate_realistic_data_load_fixed(N_dc, T)
+    % Generates realistic, distinct daily workload patterns for multiple data centers.
+    Data_load_actual = zeros(N_dc, T);
+    base_patterns = {
+        [0.6, 0.5, 0.5, 0.5, 0.5, 0.6, 0.7, 0.8, 0.9, 1.0, 1.0, 0.9, 0.8, 0.8, 0.8, 0.9, 0.9, 0.8, 0.8, 0.7, 0.7, 0.6, 0.6, 0.6]; % Office hours peak
+        [0.7, 0.7, 0.7, 0.7, 0.7, 0.8, 0.8, 0.9, 0.9, 0.9, 0.9, 0.9, 0.9, 0.8, 0.8, 0.9, 0.9, 1.0, 1.0, 1.0, 0.9, 0.8, 0.8, 0.7]; % Follow-the-sun / entertainment peak
+        [0.9, 0.8, 0.7, 0.6, 0.5, 0.5, 0.5, 0.6, 0.7, 0.8, 0.8, 0.8, 0.8, 0.8, 0.8, 0.8, 0.8, 0.9, 0.9, 1.0, 1.0, 1.0, 0.9, 0.9]  % Batch processing / overnight peak
+    };
+    for dc = 1:N_dc
+        base_load = 400 + dc * 100;
+        daily_pattern = base_patterns{mod(dc-1, length(base_patterns)) + 1};
+        if length(daily_pattern) ~= T, daily_pattern = interp1(1:24, daily_pattern, linspace(1, 24, T)); end
+        rng(100 + dc);
+        noise = 0.95 + 0.1 * rand(1, T);
+        Data_load_actual(dc, :) = base_load * daily_pattern .* noise;
+    end
+end
+
+function price_data = load_pjm_price_data(filename, T)
+    % Robustly loads PJM wholesale price data from a CSV file.
+    if ~exist(filename, 'file'), error('PJM data file %s not found.', filename); end
+    opts = delimitedTextImportOptions('NumVariables', 25, 'DataLines', [7, Inf], 'Delimiter', ',', 'VariableNamesLine', 6);
+    try
+        data_table = readtable(filename, opts);
+        price_matrix = table2array(data_table(:, 2:25));
+        day_selection = 1; % Use the first day's data
+        selected_day_prices = price_matrix(day_selection, 1:T);
+        exchange_rate = 1.0; % Assume price is already in desired currency or use a rate e.g., 7.0 for USD to CNY
+        final_prices = selected_day_prices * exchange_rate;
+        price_data.prices = reshape(final_prices, 1, T);
+    catch
+        rethrow(lasterror);
+    end
+end
+
+
